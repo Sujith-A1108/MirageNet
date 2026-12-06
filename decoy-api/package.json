@@ -1,0 +1,13 @@
+{
+  "name": "miragenet-decoy-api",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@miragenet/guard": "file:../packages/miragenet-guard",
+    "express": "^4.21.2",
+    "pg": "^8.13.1"
+  }
+}

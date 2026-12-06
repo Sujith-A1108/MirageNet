@@ -1,0 +1,10 @@
+{
+  "name": "@miragenet/guard",
+  "version": "1.0.0",
+  "description": "Zero-trust threat scoring, silent decoy routing, and canary token trap middleware",
+  "main": "index.js",
+  "dependencies": {
+    "pg": "^8.13.1",
+    "redis": "^4.7.0"
+  }
+}

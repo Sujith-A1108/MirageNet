@@ -1,0 +1,14 @@
+{
+  "name": "miragenet",
+  "version": "1.0.0",
+  "description": "Zero-Trust Canary Trap & Deceptive API Honeypot Mesh",
+  "private": true,
+  "scripts": {
+    "install:all": "npm --prefix packages/miragenet-guard install && npm --prefix proxy install && npm --prefix real-api install && npm --prefix decoy-api install",
+    "start:services": "concurrently -n PROXY,REAL,DECOY -c cyan,green,yellow \"npm --prefix proxy start\" \"npm --prefix real-api start\" \"npm --prefix decoy-api start\"",
+    "start:all": "concurrently -n PROXY,REAL,DECOY,UI -c cyan,green,yellow,magenta \"npm --prefix proxy start\" \"npm --prefix real-api start\" \"npm --prefix decoy-api start\" \"npm --prefix dashboard run dev\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}
