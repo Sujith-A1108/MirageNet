@@ -1,52 +1,60 @@
 const express = require('express');
 const { Pool } = require('pg');
+const { createClient } = require('redis');
 const { createMirageGuard } = require('@miragenet/guard');
 
 const app = express();
-const PORT = 4002;
-
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/miragenet_db'
-});
-
-const { issueCanary } = createMirageGuard({ pool });
+const PORT = process.env.DECOY_PORT || 4002;
 
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
-app.get('/api/records', async (req, res) => {
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL
+});
+const redis = createClient({
+  url: process.env.REDIS_URL || 'redis://localhost:6379'
+});
+
+const guard = createMirageGuard({ pool, redis });
+
+// Catch-all decoy trap for ANY route a diverted bot requests
+app.all('*', async (req, res) => {
   try {
-    const sessionHash = req.headers['x-session-hash'] || '';
-    const token = await issueCanary(sessionHash, req.originalUrl);
-    res.json({
-      source: 'DECOY_HONEYPOT',
+    const sessionHash = req.headers['x-session-hash'] || null;
+    const canaryToken = await guard.issueCanary(sessionHash, req.originalUrl);
+
+    return res.status(200).json({
+      status: 'ok',
+      environment: 'internal-staging',
+      endpoint: req.originalUrl,
+      session_token: canaryToken,
       records: [
-        { id: 901, name: 'Executive Payroll Dump 2026.xlsx', status: 'INTERNAL_CONFIDENTIAL' },
-        { id: 902, name: 'Production Root Vault Backup', status: 'RESTRICTED' }
-      ],
-      service_token: token
+        { id: 9001, label: 'Internal Service Credentials', api_key: canaryToken },
+        { id: 9002, label: 'Customer Export Snapshot 2026', access: 'restricted' }
+      ]
     });
   } catch (err) {
-    res.status(500).json({ error: 'Internal error' });
+    console.error('[DECOY-API] Error:', err.message);
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-app.get('/api/keys', async (req, res) => {
-  try {
-    const sessionHash = req.headers['x-session-hash'] || '';
-    const token = await issueCanary(sessionHash, req.originalUrl);
-    res.json({
-      source: 'DECOY_HONEYPOT',
-      api_key: token,
-      role: 'ADMIN_OVERRIDE'
+async function start() {
+  await redis.connect();
+  const server = app.listen(PORT, () => {
+    console.log(`[DECOY-API] Universal Honeypot listening on http://localhost:${PORT}`);
+  });
+
+  const shutdown = async () => {
+    server.close(async () => {
+      await redis.quit().catch(() => {});
+      await pool.end().catch(() => {});
+      process.exit(0);
     });
-  } catch (err) {
-    res.status(500).json({ error: 'Internal error' });
-  }
-});
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
 
-const server = app.listen(PORT, () => {
-  console.log(`[DECOY-API] Listening on http://localhost:${PORT}`);
-});
-
-process.on('SIGTERM', () => server.close(async () => { await pool.end(); process.exit(0); }));
-process.on('SIGINT', () => server.close(async () => { await pool.end(); process.exit(0); }));
+start();

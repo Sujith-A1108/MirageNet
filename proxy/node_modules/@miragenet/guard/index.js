@@ -59,6 +59,15 @@ FOR EACH ROW
 EXECUTE FUNCTION notify_canary_trip();
 `;
 
+const DEFAULT_BOT_UA_REGEX =
+  /(bot|crawler|spider|scraper|python-requests|aiohttp|httpx|curl|wget|libwww|go-http-client|java\/|okhttp|sqlmap|nikto|nmap|masscan|gobuster|ffuf|dirbuster|wfuzz|nuclei|hydra|burp|zaproxy|headless|phantomjs|selenium|puppeteer|playwright)/i;
+
+const DEFAULT_SUSPICIOUS_PATH_REGEX =
+  /(\.env|\.git|\.aws|\.ssh|wp-admin|wp-login|phpmyadmin|admin\/export|backup\.sql|dump\.sql|\/etc\/passwd|\.\.\/|actuator|swagger\.json|graphql)/i;
+
+const DEFAULT_INJECTION_REGEX =
+  /(\bUNION\b.*\bSELECT\b|' OR '1'='1|" OR "1"="1|<script>|javascript:|;\s*(cat|ls|whoami|id|wget|curl)\b)/i;
+
 function getClientIp(req) {
   const forwarded = req.headers['x-forwarded-for'];
   if (forwarded) return String(forwarded).split(',')[0].trim();
@@ -79,28 +88,28 @@ function createMirageGuard(options = {}) {
     decoyUrl = null,
     threshold = 50,
     rateWindowSec = 10,
-    rateMaxRequests = 15,
-    scoreTtlSec = null, // Optional: set e.g. 3600 so scores auto-decay in Redis
+    rateMaxRequests = 12,
+    scoreTtlSec = 3600,
     ignorePaths = ['/_mirage'],
-    suspiciousPathRegex = /(\.env|admin\/export|backup\.sql|\/etc\/passwd)/i,
-    injectionRegex = /(\bUNION\b.*\bSELECT\b|' OR '1'='1|<script>)/i,
+    trapPaths = ['/admin/debug', '/.env', '/api/internal/keys', '/backup.sql'],
+    botUserAgentRegex = DEFAULT_BOT_UA_REGEX,
+    suspiciousPathRegex = DEFAULT_SUSPICIOUS_PATH_REGEX,
+    injectionRegex = DEFAULT_INJECTION_REGEX,
     canaryPrefix = 'canary_key_',
-    autoInitSchema = false,
+    autoInitSchema = true,
+    failOpen = true,
+    onDivert = null,
     onTripwire = null
   } = options;
 
-  if (!pool) {
-    throw new Error('[@miragenet/guard] A PostgreSQL `pool` instance is required.');
-  }
-  if (!redis) {
-    throw new Error('[@miragenet/guard] A Redis `redis` client instance is required.');
-  }
+  if (!pool) throw new Error('[@miragenet/guard] PostgreSQL `pool` is required.');
+  if (!redis) throw new Error('[@miragenet/guard] Redis `redis` client is required.');
 
-  let schemaInitialized = false;
+  let schemaReady = false;
   async function ensureSchema() {
-    if (!autoInitSchema || schemaInitialized) return;
+    if (!autoInitSchema || schemaReady) return;
     await pool.query(DEFAULT_SCHEMA_SQL);
-    schemaInitialized = true;
+    schemaReady = true;
   }
 
   const canaryRegex = new RegExp(`${canaryPrefix}[a-f0-9]{12}`, 'i');
@@ -134,6 +143,40 @@ function createMirageGuard(options = {}) {
     return canaryValue;
   }
 
+  async function forwardRequest(req, res, baseTarget, sessionHash, ip, threatScore) {
+    const targetUrl = new URL(req.originalUrl, baseTarget).toString();
+    const forwardHeaders = { ...req.headers };
+    delete forwardHeaders.host;
+    delete forwardHeaders['content-length'];
+    forwardHeaders['x-session-hash'] = sessionHash;
+    forwardHeaders['x-forwarded-for'] = ip;
+    forwardHeaders['x-mirage-score'] = String(threatScore);
+
+    const fetchOptions = {
+      method: req.method,
+      headers: forwardHeaders
+    };
+
+    if (!['GET', 'HEAD'].includes(req.method.toUpperCase()) && req.body !== undefined) {
+      fetchOptions.body =
+        typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+      if (!forwardHeaders['content-type']) {
+        forwardHeaders['content-type'] = 'application/json';
+      }
+    }
+
+    const upstreamRes = await fetch(targetUrl, fetchOptions);
+    const bodyBuffer = Buffer.from(await upstreamRes.arrayBuffer());
+
+    res.status(upstreamRes.status);
+    upstreamRes.headers.forEach((value, key) => {
+      if (!['transfer-encoding', 'content-encoding', 'content-length'].includes(key.toLowerCase())) {
+        res.setHeader(key, value);
+      }
+    });
+    return res.send(bodyBuffer);
+  }
+
   async function middleware(req, res, next) {
     if (ignorePaths.some((prefix) => req.path.startsWith(prefix))) {
       return next();
@@ -141,6 +184,7 @@ function createMirageGuard(options = {}) {
 
     const ip = getClientIp(req);
     const sessionHash = getSessionHash(req, ip);
+    const ua = req.headers['user-agent'] || '';
     const serializedInput = JSON.stringify({
       url: req.originalUrl,
       headers: req.headers,
@@ -150,10 +194,11 @@ function createMirageGuard(options = {}) {
     try {
       await ensureSchema();
 
-      const trippedCanary = await checkCanaryUsage(serializedInput, ip);
       let pointsAdded = 0;
       const reasons = [];
 
+      // 1. Canary Tripwire Check
+      const trippedCanary = await checkCanaryUsage(serializedInput, ip);
       if (trippedCanary) {
         pointsAdded += 100;
         reasons.push('CANARY_TOKEN_REUSED');
@@ -167,14 +212,37 @@ function createMirageGuard(options = {}) {
         }
       }
 
+      // 2. Bot & Automation Heuristics
+      if (!ua.trim()) {
+        pointsAdded += 35;
+        reasons.push('MISSING_USER_AGENT');
+      } else if (botUserAgentRegex && botUserAgentRegex.test(ua)) {
+        pointsAdded += 45;
+        reasons.push('BOT_USER_AGENT');
+      }
+
+      // Missing Accept header is common in basic HTTP bots/scripts
+      if (!req.headers['accept']) {
+        pointsAdded += 15;
+        reasons.push('MISSING_ACCEPT_HEADER');
+      }
+
+      // 3. Honeypot Trap Paths (instant diversion)
+      if (trapPaths.some((trap) => req.path.toLowerCase() === trap.toLowerCase())) {
+        pointsAdded += threshold;
+        reasons.push('HONEYPOT_TRAP_HIT');
+      }
+
+      // 4. Sliding-Window Burst Rate Check
       const rateKey = `rate:${sessionHash}`;
       const burstCount = await redis.incr(rateKey);
       if (burstCount === 1) await redis.expire(rateKey, rateWindowSec);
       if (burstCount > rateMaxRequests) {
-        pointsAdded += 30;
-        reasons.push('BURST_TRAFFIC');
+        pointsAdded += 35;
+        reasons.push('BOT_BURST_SCRAPING');
       }
 
+      // 5. Recon Path & Injection Payload Inspection
       if (suspiciousPathRegex && suspiciousPathRegex.test(req.originalUrl)) {
         pointsAdded += 40;
         reasons.push('SUSPICIOUS_PATH');
@@ -184,6 +252,7 @@ function createMirageGuard(options = {}) {
         reasons.push('INJECTION_PATTERN');
       }
 
+      // 6. Update Cumulative Score in Redis
       const scoreKey = `score:${sessionHash}`;
       const currentScore = await redis.incrBy(scoreKey, pointsAdded);
       if (scoreTtlSec && pointsAdded > 0) {
@@ -192,6 +261,7 @@ function createMirageGuard(options = {}) {
 
       const routingMode = currentScore >= threshold ? 'DECOY' : 'REAL';
 
+      // 7. Persist Session & Events to PostgreSQL
       await pool.query(
         `INSERT INTO sessions (session_hash, client_ip, threat_score, routing_mode, last_seen)
          VALUES ($1, $2, $3, $4, NOW())
@@ -207,54 +277,53 @@ function createMirageGuard(options = {}) {
       if (reasons.length > 0 && !trippedCanary) {
         await pool.query(
           `INSERT INTO security_events (session_hash, event_type, route_target, path, details)
-           VALUES ($1, 'ANOMALY_DETECTED', $2, $3, $4::jsonb)`,
-          [sessionHash, routingMode, req.originalUrl, JSON.stringify({ reasons, score: currentScore })]
+           VALUES ($1, 'BOT_OR_ANOMALY_DETECTED', $2, $3, $4::jsonb)`,
+          [sessionHash, routingMode, req.originalUrl, JSON.stringify({ reasons, score: currentScore, ua })]
         );
       }
 
-      // Attach context + helper for direct Express app usage
+      if (routingMode === 'DECOY' && typeof onDivert === 'function') {
+        await onDivert({ sessionHash, ip, score: currentScore, reasons, path: req.originalUrl });
+      }
+
+      // Attach context for developers mounting directly in Express
       req.mirage = {
         sessionHash,
         clientIp: ip,
         threatScore: currentScore,
         routingMode,
+        isBotOrSuspicious: routingMode === 'DECOY',
         reasons,
         trippedCanary
       };
       res.issueCanary = (endpoint = req.originalUrl) => issueCanary(sessionHash, endpoint);
 
-      // Reverse-proxy mode when upstream URLs are provided
+      // Reverse-proxy forwarding if upstream URLs are configured
       if (realUrl && decoyUrl) {
-        const baseTarget = routingMode === 'DECOY' ? decoyUrl : realUrl;
-        const targetUrl = new URL(req.originalUrl, baseTarget).toString();
-
-        const fetchOptions = {
-          method: req.method,
-          headers: {
-            'content-type': 'application/json',
-            'x-session-hash': sessionHash,
-            'x-forwarded-for': ip
-          }
-        };
-        if (!['GET', 'HEAD'].includes(req.method.toUpperCase())) {
-          fetchOptions.body = JSON.stringify(req.body || {});
-        }
-
-        const upstreamRes = await fetch(targetUrl, fetchOptions);
-        const upstreamText = await upstreamRes.text();
-
-        res.status(upstreamRes.status);
-        res.set('Content-Type', upstreamRes.headers.get('content-type') || 'application/json');
-        return res.send(upstreamText);
+        const targetBase = routingMode === 'DECOY' ? decoyUrl : realUrl;
+        return await forwardRequest(req, res, targetBase, sessionHash, ip, currentScore);
       }
 
       return next();
     } catch (err) {
       console.error('[MIRAGE-GUARD] Error:', err.message);
-      if (realUrl && decoyUrl) {
-        return res.status(502).json({ error: 'Upstream unavailable' });
+      if (failOpen) {
+        req.mirage = {
+          sessionHash,
+          clientIp: ip,
+          threatScore: 0,
+          routingMode: 'REAL',
+          isBotOrSuspicious: false,
+          reasons: ['FAIL_OPEN_FALLBACK'],
+          trippedCanary: null
+        };
+        res.issueCanary = (endpoint = req.originalUrl) => issueCanary(sessionHash, endpoint);
+        if (realUrl) {
+          return forwardRequest(req, res, realUrl, sessionHash, ip, 0);
+        }
+        return next();
       }
-      return next(err);
+      return res.status(502).json({ error: 'Upstream unavailable' });
     }
   }
 
@@ -271,5 +340,8 @@ module.exports = {
   createMirageGuard,
   getSessionHash,
   getClientIp,
-  DEFAULT_SCHEMA_SQL
+  DEFAULT_SCHEMA_SQL,
+  DEFAULT_BOT_UA_REGEX,
+  DEFAULT_SUSPICIOUS_PATH_REGEX,
+  DEFAULT_INJECTION_REGEX
 };
