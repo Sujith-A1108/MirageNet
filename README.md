@@ -15,11 +15,11 @@ Watch the full demo: Click the image above to see MirageNet in action, including
                                        │ HTTP Request (:4000)
                                        ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│                   MirageNet Proxy (:4000)                          │
+│                   MirageNet Proxy (:4000)                            │
 │  ┌────────────────────────────────────────────────────────────────┐  │
-│  │              @miragenet/guard (Reusable Package)              │  │
+│  │              @miragenet/guard (Reusable Package)               │  │
 │  │  1. Fingerprint -> SHA-256(IP | User-Agent | Authorization)    │  │
-│  │  2. Canary Check  -> Scan URL/headers/body for canary_key_... │  │
+│  │  2. Canary Check  -> Scan URL/headers/body for canary_key_...  │  │
 │  │  3. Bot & Burst   -> Bot UAs, headers, Redis rate/score        │  │
 │  │  4. Heuristics    -> Suspicious paths, traps & SQLi/XSS        │  │
 │  │  5. Silent Route  -> >= threshold ? DECOY (:4002) : REAL(:4001)│  │
@@ -38,11 +38,11 @@ Watch the full demo: Click the image above to see MirageNet in action, including
    └──────────┬──────────┘
               │ pg_notify('canary_alerts')
               ▼
-   ┌──────────────────────────────────────────┬────────────────────────┐
-   │  Real API (:4001 / REAL_API_URL)         │  Decoy Honeypot (:4002)│
-   │  - Clean application endpoints           │  - Catch-all fake routes │
-   │  - Zero MirageNet code required          │  - Issues canary tokens│
-   └──────────────────────────────────────────┴────────────────────────┘
+   ┌──────────────────────────────────────────┬─────────────────────────┐
+   │  Real API (:4001 / REAL_API_URL)         │  Decoy Honeypot (:4002) │
+   │  - Clean application endpoints           │  - Catch-all fake routes│
+   │  - Zero MirageNet code required          │  - Issues canary tokens │
+   └──────────────────────────────────────────┴─────────────────────────┘
 ```
 
 ## How MirageNet Works
